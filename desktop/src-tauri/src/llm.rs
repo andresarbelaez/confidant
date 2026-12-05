@@ -836,27 +836,88 @@ pub async fn find_existing_models() -> Result<Vec<String>, String> {
     Ok(found_models)
 }
 
-/// Download model from URL
+/// SHA-256 of the models the app offers for download (bundled default and Settings options),
+/// keyed by their URL pinned to a fixed HuggingFace revision.
+const KNOWN_MODEL_SHA256: &[(&str, &str)] = &[
+    (
+        crate::bundled_defaults::DEFAULT_MODEL_URL,
+        "6c1a2b41161032677be168d354123594c0e6e67d2b9227c84f296ad037c728ff",
+    ),
+    (
+        "https://huggingface.co/TheBloke/Mistral-7B-Instruct-v0.2-GGUF/resolve/3a6fbf4a41a1d52e415a4958cde6856d34b2db93/mistral-7b-instruct-v0.2.Q4_K_M.gguf",
+        "3e0039fd0273fcbebb49228943b17831aadd55cbcbf56f0af00499be2040ccf9",
+    ),
+];
+
+fn known_model_sha256(url: &str) -> Option<&'static str> {
+    KNOWN_MODEL_SHA256.iter().find(|(u, _)| *u == url).map(|(_, sha)| *sha)
+}
+
+fn file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path).map_err(|e| format!("Failed to open model file: {}", e))?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(|e| format!("Failed to read model file: {}", e))?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Download model from URL. The file only appears at `output_path` once it is complete
+/// and, for the models the app offers, matches its published SHA-256.
 #[tauri::command]
 pub async fn download_model(url: String, output_path: String) -> Result<(), String> {
+    // One download at a time: a second call for the same file (React StrictMode runs effects twice,
+    // or Settings during the first-run download) would share the .part file. Once the first call
+    // finishes, the second finds the verified file and returns.
+    static DOWNLOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = DOWNLOAD_LOCK.lock().await;
+    download_verified(&url, Path::new(&output_path), known_model_sha256(&url)).await
+}
+
+async fn download_verified(url: &str, output: &Path, expected_sha256: Option<&str>) -> Result<(), String> {
     #[cfg(debug_assertions)]
-    eprintln!("[Download] Starting: {} -> {}", url, output_path);
+    eprintln!("[Download] Starting: {} -> {}", url, output.display());
     
     // Create parent directory if it doesn't exist
-    if let Some(parent) = Path::new(&output_path).parent() {
+    if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create directory: {}", e))?;
     }
     
-    // Check if file already exists
-    if Path::new(&output_path).exists() {
-        #[cfg(debug_assertions)]
-        eprintln!("[Download] File exists, skipping");
-        return Ok(());
+    if output.exists() {
+        let Some(expected) = expected_sha256 else {
+            #[cfg(debug_assertions)]
+            eprintln!("[Download] File exists, skipping");
+            return Ok(());
+        };
+        let path = output.to_path_buf();
+        let actual = tokio::task::spawn_blocking(move || file_sha256(&path))
+            .await
+            .map_err(|e| format!("Failed to check model file: {}", e))??;
+        if actual == expected {
+            return Ok(());
+        }
+        // Left behind by an interrupted download in an older version.
+        fs::remove_file(output)
+            .map_err(|e| format!("Failed to remove incomplete model file: {}", e))?;
     }
     
-    // Download file
-    let response = reqwest::get(&url)
+    let mut part_path = output.as_os_str().to_owned();
+    part_path.push(".part");
+    let part_path = PathBuf::from(part_path);
+    if let Err(e) = download_to(url, &part_path, expected_sha256).await {
+        let _ = fs::remove_file(&part_path);
+        return Err(e);
+    }
+    fs::rename(&part_path, output)
+        .map_err(|e| format!("Failed to move downloaded model into place: {}", e))
+}
+
+async fn download_to(url: &str, path: &Path, expected_sha256: Option<&str>) -> Result<(), String> {
+    use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
+    use std::io::Write as IoWrite;
+    
+    let response = reqwest::get(url)
         .await
         .map_err(|e| format!("Failed to start download: {}", e))?;
     
@@ -865,19 +926,18 @@ pub async fn download_model(url: String, output_path: String) -> Result<(), Stri
     }
     
     let total_size = response.content_length();
-    let mut file = fs::File::create(&output_path)
+    let mut file = fs::File::create(path)
         .map_err(|e| format!("Failed to create file: {}", e))?;
+    let mut hasher = Sha256::new();
     
     let mut stream = response.bytes_stream();
     let mut downloaded: u64 = 0;
-    
-    use futures_util::StreamExt;
-    use std::io::Write as IoWrite;
     
     while let Some(item) = stream.next().await {
         let chunk = item.map_err(|e| format!("Download error: {}", e))?;
         file.write_all(&chunk)
             .map_err(|e| format!("Failed to write to file: {}", e))?;
+        hasher.update(&chunk);
         downloaded += chunk.len() as u64;
         
         if let Some(total) = total_size {
@@ -888,6 +948,132 @@ pub async fn download_model(url: String, output_path: String) -> Result<(), Stri
             }
         }
     }
-    
+    file.sync_all()
+        .map_err(|e| format!("Failed to write to file: {}", e))?;
+
+    if let Some(expected) = expected_sha256 {
+        if format!("{:x}", hasher.finalize()) != expected {
+            return Err("Downloaded model is corrupt (checksum mismatch). Please try again.".to_string());
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const BODY: &[u8] = b"gguf model bytes";
+
+    /// Serves one response announcing `BODY.len()` bytes but sending only `sent` of them.
+    async fn serve_once(sent: usize) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", BODY.len());
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&BODY[..sent]).await.unwrap();
+        });
+        format!("http://{}/model.gguf", addr)
+    }
+
+    fn body_sha256() -> String {
+        format!("{:x}", Sha256::digest(BODY))
+    }
+
+    fn temp_output(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("confidant-download-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir.join("model.gguf")
+    }
+
+    fn part_of(output: &Path) -> PathBuf {
+        output.with_file_name("model.gguf.part")
+    }
+
+    #[tokio::test]
+    async fn complete_download_with_matching_checksum_is_moved_into_place() {
+        let output = temp_output("ok");
+        let url = serve_once(BODY.len()).await;
+
+        download_verified(&url, &output, Some(&body_sha256())).await.unwrap();
+
+        assert_eq!(fs::read(&output).unwrap(), BODY);
+        assert!(!part_of(&output).exists());
+    }
+
+    #[tokio::test]
+    async fn interrupted_download_leaves_no_model_file() {
+        let output = temp_output("cut");
+        let url = serve_once(4).await;
+
+        assert!(download_verified(&url, &output, None).await.is_err());
+        assert!(!output.exists());
+        assert!(!part_of(&output).exists());
+    }
+
+    #[tokio::test]
+    async fn checksum_mismatch_leaves_no_model_file() {
+        let output = temp_output("bad");
+        let url = serve_once(BODY.len()).await;
+
+        let err = download_verified(&url, &output, Some(&"0".repeat(64))).await.unwrap_err();
+        assert!(err.contains("checksum"));
+        assert!(!output.exists());
+    }
+
+    #[tokio::test]
+    async fn existing_file_that_fails_the_checksum_is_downloaded_again() {
+        let output = temp_output("stale");
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+        fs::write(&output, b"gguf mo").unwrap();
+        let url = serve_once(BODY.len()).await;
+
+        download_verified(&url, &output, Some(&body_sha256())).await.unwrap();
+
+        assert_eq!(fs::read(&output).unwrap(), BODY);
+    }
+
+    #[tokio::test]
+    async fn concurrent_downloads_of_the_same_file_both_succeed() {
+        let output = temp_output("twice");
+        let url = serve_once(BODY.len()).await;
+        let path = output.to_string_lossy().to_string();
+
+        let (first, second) = tokio::join!(
+            download_model(url.clone(), path.clone()),
+            download_model(url, path),
+        );
+
+        assert_eq!((first, second), (Ok(()), Ok(())));
+        assert_eq!(fs::read(&output).unwrap(), BODY);
+    }
+
+    #[tokio::test]
+    async fn existing_file_with_matching_checksum_is_kept_without_downloading() {
+        let output = temp_output("kept");
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+        fs::write(&output, BODY).unwrap();
+
+        download_verified("http://127.0.0.1:9/unreachable", &output, Some(&body_sha256())).await.unwrap();
+
+        assert_eq!(fs::read(&output).unwrap(), BODY);
+    }
+
+    #[test]
+    fn every_model_offered_in_settings_has_a_known_checksum() {
+        let urls: Vec<&str> = include_str!("../../src/config/model-options.ts")
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("url: '")?.split('\'').next())
+            .collect();
+        assert!(!urls.is_empty());
+        for url in urls {
+            assert!(known_model_sha256(url).is_some(), "{url}");
+        }
+    }
 }
