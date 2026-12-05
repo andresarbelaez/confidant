@@ -27,16 +27,15 @@ let cacheData: ResponseCache | null = null;
 /**
  * Normalize query for cache matching
  * - Lowercase
- * - Trim whitespace
- * - Normalize multiple spaces to single space
- * - Remove punctuation (optional, but helps with matching)
+ * - Remove punctuation and symbols, keeping letters of every script
+ * - Collapse whitespace and trim
  */
-export function normalizeQuery(query: string): string {
+function normalizeQuery(query: string): string {
   return query
     .toLowerCase()
-    .trim()
-    .replace(/\s+/g, ' ') // Multiple spaces to single
-    .replace(/[^\w\s]/g, ''); // Remove punctuation for better matching
+    .replace(/[^\p{L}\p{N}\s]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 // Note: Cache file path is now handled by Rust backend
@@ -159,33 +158,6 @@ export async function getCachedResponse(
   }
   
   return null;
-}
-
-/**
- * Cache a response for a query
- */
-export async function cacheResponse(
-  query: string,
-  response: string,
-  language: LanguageCode
-): Promise<void> {
-  // Ensure cache is loaded
-  if (!cacheData || cacheData.language !== language) {
-    await initializeCache(language);
-  }
-  
-  const normalized = normalizeQuery(query);
-  const now = new Date().toISOString();
-  
-  cacheData!.responses[normalized] = {
-    query: normalized,
-    response,
-    language,
-    createdAt: now,
-    hitCount: 0,
-  };
-  
-  await saveCache(cacheData!);
 }
 
 /**

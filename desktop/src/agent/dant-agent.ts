@@ -5,7 +5,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { getCachedResponse, cacheResponse, normalizeQuery, initializeCache } from '../utils/response-cache';
+import { getCachedResponse, initializeCache } from '../utils/response-cache';
 import { logLLMGeneration, logLLMStreamStats } from '../utils/appTiming';
 import { LanguageCode } from '../i18n';
 
@@ -172,9 +172,12 @@ export class DantAgent {
       await initializeCache(language);
     }
     
-    // Check cache for both first and subsequent messages (greetings/identity use updated cached responses)
-    const normalizedQuery = normalizeQuery(query);
-    const cachedResponse = await getCachedResponse(normalizedQuery, language);
+    // Canned replies only open a conversation. Later messages such as "I'm struggling" or "help"
+    // need the model, which sees what was already said.
+    const isOpeningMessage = !this.conversationHistory.some(m => m.role === 'user');
+    const cachedResponse = isOpeningMessage
+      ? await getCachedResponse(query, language)
+      : null;
     
     if (cachedResponse) {
       const wasFirstMessage = this.isFirstMessage;
@@ -460,13 +463,6 @@ Assistant:`;
     }
 
     const usedRAGFlag = useRAG && sources.length > 0;
-    const normalized = normalizeQuery(query);
-    const commonQueries = ['hi', 'hello', 'hey', 'how are you', 'good morning', 'i have a question', 'what can you help with', 'help', 'i am struggling', "i'm struggling"];
-    if (commonQueries.includes(normalized)) {
-      cacheResponse(normalized, assistantMessage, language).catch(err => {
-        console.warn('[Agent] Failed to cache response:', err);
-      });
-    }
 
     const metrics: ResponseMetrics | undefined =
       llmDurationMs >= 0 && charCount >= 0
