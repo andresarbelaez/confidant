@@ -92,7 +92,7 @@ flowchart TB
    Model path / KB options → `invoke('initialize_model')` or `invoke('initialize_vector_store')` / `add_documents` → Rust runs or spawns Python; UI shows progress and status.
 
 3. **User & persistence**  
-   Profiles, password, language → `user_management` commands. Chat history and response cache → Rust + local files (no Python).
+   Profiles, password, language → `user_management` commands. Chat history and response cache → Rust + local files (no Python). A profile is unlocked in the Rust backend only by its password, for the current run; loading or saving chats, selecting a profile and deleting it are refused for any other profile (clearing a chat is not), and chat history is encrypted on disk (XChaCha20-Poly1305, key derived from the password with Argon2id).
 
 ---
 
