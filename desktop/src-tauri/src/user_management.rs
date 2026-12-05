@@ -3,10 +3,80 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use argon2::Argon2;
 use bcrypt::{hash, verify, DEFAULT_COST};
+use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use chrono::Utc;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
+
+const PROFILE_LOCKED: &str = "This profile is locked. Enter its password first.";
+const NONCE_LEN: usize = 24;
+
+/// The profile whose password was entered in this run, and the key to its chat history.
+/// Held only in memory, so every profile is locked again when the app restarts.
+#[derive(Default)]
+pub struct Session(Mutex<Option<UnlockedProfile>>);
+
+struct UnlockedProfile {
+    user_id: String,
+    chat_key: [u8; 32],
+}
+
+impl Session {
+    fn unlock(&self, user_id: &str, chat_key: [u8; 32]) {
+        *self.0.lock().unwrap() = Some(UnlockedProfile { user_id: user_id.to_string(), chat_key });
+    }
+
+    fn lock(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    fn user_id(&self) -> Option<String> {
+        self.0.lock().unwrap().as_ref().map(|p| p.user_id.clone())
+    }
+
+    /// The chat key, if `user_id` is the unlocked profile.
+    fn chat_key(&self, user_id: &str) -> Result<[u8; 32], String> {
+        match self.0.lock().unwrap().as_ref() {
+            Some(p) if p.user_id == user_id => Ok(p.chat_key),
+            _ => Err(PROFILE_LOCKED.to_string()),
+        }
+    }
+}
+
+fn derive_chat_key(password: &str, salt: &str) -> Result<[u8; 32], String> {
+    let mut key = [0u8; 32];
+    Argon2::default()
+        .hash_password_into(password.as_bytes(), salt.as_bytes(), &mut key)
+        .map_err(|e| format!("Failed to derive chat key: {}", e))?;
+    Ok(key)
+}
+
+/// Encrypts messages as nonce || ciphertext. The user id is bound in as associated data,
+/// so one profile's file cannot be swapped into another's folder.
+fn encrypt_chat(key: &[u8; 32], user_id: &str, messages: &[ChatMessage]) -> Result<Vec<u8>, String> {
+    let plaintext = serde_json::to_vec(messages)
+        .map_err(|e| format!("Failed to serialize chat history: {}", e))?;
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let ciphertext = XChaCha20Poly1305::new(key.into())
+        .encrypt(&nonce, Payload { msg: &plaintext, aad: user_id.as_bytes() })
+        .map_err(|_| "Failed to encrypt chat history".to_string())?;
+    Ok([nonce.as_slice(), &ciphertext].concat())
+}
+
+fn decrypt_chat(key: &[u8; 32], user_id: &str, data: &[u8]) -> Result<Vec<ChatMessage>, String> {
+    if data.len() < NONCE_LEN {
+        return Err("Chat history file is corrupt".to_string());
+    }
+    let (nonce, ciphertext) = data.split_at(NONCE_LEN);
+    let plaintext = XChaCha20Poly1305::new(key.into())
+        .decrypt(XNonce::from_slice(nonce), Payload { msg: ciphertext, aad: user_id.as_bytes() })
+        .map_err(|_| "Chat history could not be decrypted".to_string())?;
+    serde_json::from_slice(&plaintext).map_err(|e| format!("Failed to parse chat history: {}", e))
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct User {
@@ -14,6 +84,9 @@ pub struct User {
     pub name: String,
     #[serde(default)]
     password_hash: String, // Defaults to empty string if missing (for backward compatibility)
+    /// Salt for the chat encryption key. Profiles created before encryption get one on next unlock.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    chat_key_salt: String,
     #[serde(default = "default_language")]
     pub language: String, // Language code (e.g., "en", "es", "fr")
     pub created_at: String,
@@ -56,12 +129,6 @@ fn get_users_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(data_dir.join("users.json"))
 }
 
-/// Get current user file path
-fn get_current_user_file_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let data_dir = get_app_data_dir(app)?;
-    Ok(data_dir.join("current_user.json"))
-}
-
 /// Get user directory path
 fn get_user_dir_path(app: &AppHandle, user_id: &str) -> Result<PathBuf, String> {
     let data_dir = get_app_data_dir(app)?;
@@ -71,10 +138,32 @@ fn get_user_dir_path(app: &AppHandle, user_id: &str) -> Result<PathBuf, String> 
     Ok(users_dir.join(user_id))
 }
 
-/// Path to single chat file per user.
+/// Path to the user's encrypted chat file.
 fn get_chat_history_path(app: &AppHandle, user_id: &str) -> Result<PathBuf, String> {
     let user_dir = get_user_dir_path(app, user_id)?;
+    Ok(user_dir.join("chats.enc"))
+}
+
+/// Path to the plaintext chat file written by older versions; it is encrypted and removed on first load.
+fn get_legacy_chat_history_path(app: &AppHandle, user_id: &str) -> Result<PathBuf, String> {
+    let user_dir = get_user_dir_path(app, user_id)?;
     Ok(user_dir.join("chats.json"))
+}
+
+fn write_chat_file(app: &AppHandle, key: &[u8; 32], user_id: &str, messages: &[ChatMessage]) -> Result<(), String> {
+    let chat_file = get_chat_history_path(app, user_id)?;
+    if let Some(parent) = chat_file.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create user directory: {}", e))?;
+    }
+    fs::write(&chat_file, encrypt_chat(key, user_id, messages)?)
+        .map_err(|e| format!("Failed to write chat history: {}", e))?;
+    let legacy = get_legacy_chat_history_path(app, user_id)?;
+    if legacy.exists() {
+        fs::remove_file(&legacy)
+            .map_err(|e| format!("Failed to remove plaintext chat history: {}", e))?;
+    }
+    Ok(())
 }
 
 /// One-time reverse migration: if user has multi-chat format (chat_list.json + chats/*.json),
@@ -112,7 +201,7 @@ fn migrate_multi_chat_to_single_if_needed(app: &AppHandle, user_id: &str) -> Res
         .map_err(|e| format!("Failed to read chat messages: {}", e))?;
     let messages: Vec<ChatMessage> = serde_json::from_str(&msg_content)
         .map_err(|e| format!("Failed to parse chat messages: {}", e))?;
-    let chat_file = get_chat_history_path(app, user_id)?;
+    let chat_file = get_legacy_chat_history_path(app, user_id)?;
     if let Some(p) = chat_file.parent() {
         fs::create_dir_all(p).map_err(|e| format!("Failed to create user dir: {}", e))?;
     }
@@ -189,7 +278,10 @@ fn save_users(app: &AppHandle, users: &[User]) -> Result<(), String> {
     #[cfg(debug_assertions)]
     eprintln!("[User Management] Serialized {} bytes", content.len());
     
-    fs::write(&users_file, content)
+    // Write then rename, so a crash never leaves a truncated users.json: it holds the chat key salts.
+    let tmp_file = users_file.with_extension("json.tmp");
+    fs::write(&tmp_file, content)
+        .and_then(|_| fs::rename(&tmp_file, &users_file))
         .map_err(|e| {
             #[cfg(debug_assertions)]
             eprintln!("[User Management] File write failed: {} (path: {:?})", e, users_file);
@@ -216,7 +308,12 @@ pub async fn get_users(app: AppHandle) -> Result<Vec<UserPublic>, String> {
 
 /// Create a new user
 #[tauri::command]
-pub async fn create_user(app: AppHandle, name: String, password: String) -> Result<UserPublic, String> {
+pub async fn create_user(
+    app: AppHandle,
+    session: State<'_, Session>,
+    name: String,
+    password: String,
+) -> Result<UserPublic, String> {
     #[cfg(debug_assertions)]
     eprintln!("[User Management] Creating user: name='{}', password_len={}", name, password.len());
     
@@ -238,6 +335,11 @@ pub async fn create_user(app: AppHandle, name: String, password: String) -> Resu
         #[cfg(debug_assertions)]
         eprintln!("[User Management] Validation failed: password too short ({})", password.len());
         return Err("Password must be at least 4 characters long".to_string());
+    }
+    // bcrypt ignores everything past 72 bytes, but the chat key uses the whole password: a longer
+    // one would pass the password check with a wrong ending and then fail to open the chat history.
+    if password.len() > 72 {
+        return Err("Password is too long".to_string());
     }
     
     // Load existing users
@@ -272,9 +374,11 @@ pub async fn create_user(app: AppHandle, name: String, password: String) -> Resu
         id: Uuid::new_v4().to_string(),
         name: name.to_string(),
         password_hash,
+        chat_key_salt: Uuid::new_v4().to_string(),
         language: "en".to_string(), // Default to English
         created_at: Utc::now().to_rfc3339(),
     };
+    let chat_key = derive_chat_key(&password, &user.chat_key_salt)?;
     
     #[cfg(debug_assertions)]
     eprintln!("[User Management] Created user: id='{}', name='{}'", user.id, user.name);
@@ -292,6 +396,9 @@ pub async fn create_user(app: AppHandle, name: String, password: String) -> Resu
     #[cfg(debug_assertions)]
     eprintln!("[User Management] User created successfully: id='{}'", user.id);
     
+    // The creator just chose the password, so the new profile starts unlocked.
+    session.unlock(&user.id, chat_key);
+    
     // Return public user info
     Ok(UserPublic {
         id: user.id,
@@ -300,120 +407,95 @@ pub async fn create_user(app: AppHandle, name: String, password: String) -> Resu
     })
 }
 
-/// Verify password for a user
+/// Verify password for a user. On success the profile is unlocked for this run.
 #[tauri::command]
-pub async fn verify_password(app: AppHandle, user_id: String, password: String) -> Result<bool, String> {
-    let users = load_users(&app)?;
+pub async fn verify_password(
+    app: AppHandle,
+    session: State<'_, Session>,
+    user_id: String,
+    password: String,
+) -> Result<bool, String> {
+    let mut users = load_users(&app)?;
     
-    let user = users.iter()
+    let user = users.iter_mut()
         .find(|u| u.id == user_id)
         .ok_or_else(|| "User not found".to_string())?;
     
-    verify(&password, &user.password_hash)
-        .map_err(|e| format!("Failed to verify password: {}", e))
+    if !verify(&password, &user.password_hash)
+        .map_err(|e| format!("Failed to verify password: {}", e))?
+    {
+        return Ok(false);
+    }
+    
+    let salt_added = user.chat_key_salt.is_empty();
+    if salt_added {
+        user.chat_key_salt = Uuid::new_v4().to_string();
+    }
+    let chat_key = derive_chat_key(&password, &user.chat_key_salt)?;
+    if salt_added {
+        save_users(&app, &users)?;
+    }
+    session.unlock(&user_id, chat_key);
+    Ok(true)
 }
 
-/// Get current logged-in user
+/// Get the profile unlocked in this run, if any
 #[tauri::command]
-pub async fn get_current_user(app: AppHandle) -> Result<Option<String>, String> {
-    let current_user_file = get_current_user_file_path(&app)?;
-    
-    if !current_user_file.exists() {
-        return Ok(None);
-    }
-    
-    let content = fs::read_to_string(&current_user_file)
-        .map_err(|e| format!("Failed to read current user file: {}", e))?;
-    
-    let user_id: String = serde_json::from_str(&content)
-        .map_err(|e| format!("Failed to parse current user file: {}", e))?;
-    
-    // Verify user still exists
-    let users = load_users(&app)?;
-    if users.iter().any(|u| u.id == user_id) {
-        Ok(Some(user_id))
-    } else {
-        // User doesn't exist anymore, clear current user
-        set_current_user(app, None).await?;
-        Ok(None)
-    }
+pub async fn get_current_user(session: State<'_, Session>) -> Result<Option<String>, String> {
+    Ok(session.user_id())
 }
 
-/// Clear current user file (sync). Call on app exit so next launch shows user selection.
-pub fn clear_current_user_on_exit(app: &AppHandle) -> Result<(), String> {
-    let current_user_file = get_current_user_file_path(app)?;
-    if current_user_file.exists() {
-        fs::remove_file(&current_user_file)
-            .map_err(|e| format!("Failed to remove current user file: {}", e))?;
-    }
-    Ok(())
-}
-
-/// Set current logged-in user (None for guest/logout)
+/// Set the current profile. A profile can only be selected after its password was verified;
+/// None locks the session (logout or switching profile).
 #[tauri::command]
-pub async fn set_current_user(app: AppHandle, user_id: Option<String>) -> Result<(), String> {
-    let current_user_file = get_current_user_file_path(&app)?;
-    
-    if let Some(id) = user_id {
-        // Verify user exists
-        let users = load_users(&app)?;
-        if !users.iter().any(|u| u.id == id) {
-            return Err("User not found".to_string());
-        }
-        
-        // Save current user
-        let content = serde_json::to_string(&id)
-            .map_err(|e| format!("Failed to serialize user ID: {}", e))?;
-        fs::write(&current_user_file, content)
-            .map_err(|e| format!("Failed to write current user file: {}", e))?;
-    } else {
-        // Remove current user file (guest mode or logout)
-        if current_user_file.exists() {
-            fs::remove_file(&current_user_file)
-                .map_err(|e| format!("Failed to remove current user file: {}", e))?;
+pub async fn set_current_user(session: State<'_, Session>, user_id: Option<String>) -> Result<(), String> {
+    match user_id {
+        Some(id) => session.chat_key(&id).map(|_| ()),
+        None => {
+            session.lock();
+            Ok(())
         }
     }
-    
-    Ok(())
 }
 
-/// Load chat history for a user (single chat).
+/// Load chat history for the unlocked user (single chat).
 #[tauri::command]
-pub async fn load_user_chat(app: AppHandle, user_id: String) -> Result<Vec<ChatMessage>, String> {
-    let users = load_users(&app)?;
-    if !users.iter().any(|u| u.id == user_id) {
-        return Err("User not found".to_string());
-    }
+pub async fn load_user_chat(
+    app: AppHandle,
+    session: State<'_, Session>,
+    user_id: String,
+) -> Result<Vec<ChatMessage>, String> {
+    let key = session.chat_key(&user_id)?;
     migrate_multi_chat_to_single_if_needed(&app, &user_id)?;
     let chat_file = get_chat_history_path(&app, &user_id)?;
-    if !chat_file.exists() {
+    if chat_file.exists() {
+        let data = fs::read(&chat_file)
+            .map_err(|e| format!("Failed to read chat history: {}", e))?;
+        return decrypt_chat(&key, &user_id, &data);
+    }
+    let legacy = get_legacy_chat_history_path(&app, &user_id)?;
+    if !legacy.exists() {
         return Ok(Vec::new());
     }
-    let content = fs::read_to_string(&chat_file)
+    let content = fs::read_to_string(&legacy)
         .map_err(|e| format!("Failed to read chat history: {}", e))?;
     let messages: Vec<ChatMessage> = serde_json::from_str(&content)
         .map_err(|e| format!("Failed to parse chat history: {}", e))?;
+    write_chat_file(&app, &key, &user_id, &messages)?;
     Ok(messages)
 }
 
-/// Save chat history for a user (single chat).
+/// Save chat history for the unlocked user (single chat), encrypted with the profile's key.
 #[tauri::command]
-pub async fn save_user_chat(app: AppHandle, user_id: String, messages: Vec<ChatMessage>) -> Result<(), String> {
-    let users = load_users(&app)?;
-    if !users.iter().any(|u| u.id == user_id) {
-        return Err("User not found".to_string());
-    }
+pub async fn save_user_chat(
+    app: AppHandle,
+    session: State<'_, Session>,
+    user_id: String,
+    messages: Vec<ChatMessage>,
+) -> Result<(), String> {
+    let key = session.chat_key(&user_id)?;
     migrate_multi_chat_to_single_if_needed(&app, &user_id)?;
-    let chat_file = get_chat_history_path(&app, &user_id)?;
-    if let Some(parent) = chat_file.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create user directory: {}", e))?;
-    }
-    let content = serde_json::to_string_pretty(&messages)
-        .map_err(|e| format!("Failed to serialize chat history: {}", e))?;
-    fs::write(&chat_file, content)
-        .map_err(|e| format!("Failed to write chat history: {}", e))?;
-    Ok(())
+    write_chat_file(&app, &key, &user_id, &messages)
 }
 
 /// Delete all chat history for a user.
@@ -424,10 +506,11 @@ pub async fn delete_user_chat(app: AppHandle, user_id: String) -> Result<(), Str
         return Err("User not found".to_string());
     }
     migrate_multi_chat_to_single_if_needed(&app, &user_id)?;
-    let chat_file = get_chat_history_path(&app, &user_id)?;
-    if chat_file.exists() {
-        fs::remove_file(&chat_file)
-            .map_err(|e| format!("Failed to delete chat history: {}", e))?;
+    for chat_file in [get_chat_history_path(&app, &user_id)?, get_legacy_chat_history_path(&app, &user_id)?] {
+        if chat_file.exists() {
+            fs::remove_file(&chat_file)
+                .map_err(|e| format!("Failed to delete chat history: {}", e))?;
+        }
     }
     let user_dir = get_user_dir_path(&app, &user_id)?;
     let list_path = user_dir.join("chat_list.json");
@@ -446,9 +529,11 @@ pub async fn delete_user_chat(app: AppHandle, user_id: String) -> Result<(), Str
     Ok(())
 }
 
-/// Delete a user and their data
+/// Delete the unlocked user and their data
 #[tauri::command]
-pub async fn delete_user(app: AppHandle, user_id: String) -> Result<(), String> {
+pub async fn delete_user(app: AppHandle, session: State<'_, Session>, user_id: String) -> Result<(), String> {
+    session.chat_key(&user_id)?;
+    
     // Load users
     let mut users = load_users(&app)?;
     
@@ -462,21 +547,15 @@ pub async fn delete_user(app: AppHandle, user_id: String) -> Result<(), String> 
     
     // Save updated users list
     save_users(&app, &users)?;
-    
+    session.lock();
+
     // Delete user directory and all its contents
     let user_dir = get_user_dir_path(&app, &user_id)?;
     if user_dir.exists() {
         fs::remove_dir_all(&user_dir)
             .map_err(|e| format!("Failed to delete user directory: {}", e))?;
     }
-    
-    // If this was the current user, clear current user
-    if let Ok(Some(current_id)) = get_current_user(app.clone()).await {
-        if current_id == user_id {
-            set_current_user(app, None).await?;
-        }
-    }
-    
+
     Ok(())
 }
 
@@ -506,4 +585,53 @@ pub async fn set_user_language(app: AppHandle, user_id: String, language: String
     save_users(&app, &users)?;
     
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SALT: &str = "5f0c2b9e-1d4a-4c8e-9b7a-3e2f1a0d6c55";
+
+    fn messages() -> Vec<ChatMessage> {
+        vec![ChatMessage {
+            role: "user".to_string(),
+            content: "I have been feeling low".to_string(),
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+        }]
+    }
+
+    #[test]
+    fn chat_round_trips_and_is_not_stored_in_plaintext() {
+        let key = derive_chat_key("hunter22", SALT).unwrap();
+        let data = encrypt_chat(&key, "alice", &messages()).unwrap();
+
+        assert!(!String::from_utf8_lossy(&data).contains("feeling low"));
+        assert_eq!(decrypt_chat(&key, "alice", &data).unwrap()[0].content, "I have been feeling low");
+    }
+
+    #[test]
+    fn chat_cannot_be_read_with_another_password_or_by_another_profile() {
+        let key = derive_chat_key("hunter22", SALT).unwrap();
+        let data = encrypt_chat(&key, "alice", &messages()).unwrap();
+
+        let wrong_password = derive_chat_key("hunter23", SALT).unwrap();
+        assert!(decrypt_chat(&wrong_password, "alice", &data).is_err());
+        assert!(decrypt_chat(&key, "bob", &data).is_err());
+        assert!(decrypt_chat(&key, "alice", &data[..NONCE_LEN - 1]).is_err());
+    }
+
+    #[test]
+    fn session_releases_the_key_only_for_the_unlocked_profile() {
+        let session = Session::default();
+        assert!(session.chat_key("alice").is_err());
+
+        session.unlock("alice", [7; 32]);
+        assert_eq!(session.chat_key("alice").unwrap(), [7; 32]);
+        assert!(session.chat_key("bob").is_err());
+
+        session.lock();
+        assert!(session.chat_key("alice").is_err());
+        assert_eq!(session.user_id(), None);
+    }
 }

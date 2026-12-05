@@ -18,13 +18,11 @@ use vector_store::{
 };
 use embeddings::{generate_embedding, generate_embeddings_batch};
 use user_management::{
-    get_users, create_user, verify_password, get_current_user, set_current_user,
-    clear_current_user_on_exit,
+    get_users, create_user, verify_password, get_current_user, set_current_user, Session,
     save_user_chat, load_user_chat, delete_user_chat, delete_user, get_user_language, set_user_language,
 };
 use cache::{read_cache_file, write_cache_file};
 use bundled_defaults::ensure_bundled_defaults_initialized;
-use tauri::Manager;
 
 /// Print a message to stderr so it appears in the terminal when running the app (e.g. dev timing logs).
 #[tauri::command]
@@ -36,11 +34,7 @@ fn log_to_terminal(message: String) -> Result<(), String> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                let _ = clear_current_user_on_exit(&window.app_handle());
-            }
-        })
+        .manage(Session::default())
         .invoke_handler(tauri::generate_handler![
             // LLM commands
             initialize_model,
