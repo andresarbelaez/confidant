@@ -18,6 +18,10 @@ fn get_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
 
 /// Get cache file path for a language
 fn get_cache_file_path(app: &AppHandle, language: &str) -> Result<PathBuf, String> {
+    // The language becomes part of a file name; anything but a plain code could leave the cache folder.
+    if language.is_empty() || language.len() > 16 || !language.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("Invalid language code".to_string());
+    }
     let cache_dir = get_cache_dir(app)?;
     Ok(cache_dir.join(format!("responses_{}.json", language)))
 }
