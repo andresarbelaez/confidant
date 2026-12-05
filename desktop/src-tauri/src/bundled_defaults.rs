@@ -26,8 +26,13 @@ const DEFAULT_MODEL_ID: &str = "llama-3.2-3b-instruct-q4_k_m";
 /// Filename used when downloading default model from URL (last segment of HuggingFace URL).
 const DEFAULT_MODEL_DOWNLOAD_FILENAME: &str = "Llama-3.2-3B-Instruct-Q4_K_M.gguf";
 
-/// URL for the default model (same as in setup-full-bundle.sh). Used for first-run auto-download.
-const DEFAULT_MODEL_URL: &str = "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf";
+/// Size in bytes of the file at DEFAULT_MODEL_URL. A smaller file under that name was cut off mid-download.
+/// Change it together with DEFAULT_MODEL_URL and its SHA-256 in llm.rs (KNOWN_MODEL_SHA256).
+const DEFAULT_MODEL_DOWNLOAD_SIZE: u64 = 2_019_377_696;
+
+/// URL for the default model, pinned to a HuggingFace revision so its checksum in llm.rs stays valid.
+/// Used for first-run auto-download.
+pub(crate) const DEFAULT_MODEL_URL: &str = "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/5ab33fa94d1d04e903623ae72c95d1696f09f9e8/Llama-3.2-3B-Instruct-Q4_K_M.gguf";
 
 /// Relative path to bundled KB JSON in resources (same format as URL-loaded package: manifest, documents, embeddings).
 const BUNDLED_KB_FILENAME: &str = "default_kb.json";
@@ -107,7 +112,9 @@ fn resolve_bundled_model_path(app: &AppHandle) -> Option<PathBuf> {
             if p.exists() {
                 if let Ok(metadata) = fs::metadata(&p) {
                     let size_gb = metadata.len() as f64 / (1024.0 * 1024.0 * 1024.0);
-                    if size_gb >= 1.0 {
+                    let complete = name != DEFAULT_MODEL_DOWNLOAD_FILENAME
+                        || metadata.len() == DEFAULT_MODEL_DOWNLOAD_SIZE;
+                    if size_gb >= 1.0 && complete {
                         return Some(p);
                     }
                 }
